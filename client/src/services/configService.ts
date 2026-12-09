@@ -337,7 +337,7 @@ export async function saveConfig(
     // 触发 beforeunload，writeTextFile 已经把目标文件截断为 0 字节但内容还没
     // 落盘），目标文件也只会停留在上一份完整内容，不会出现空 / 损坏的
     // mxu-{projectName}.json。
-    const tempPath = configPath + '.tmp';
+    const tempPath = `${configPath}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
     try {
       await writeTextFile(tempPath, content);
       await rename(tempPath, configPath);

@@ -393,6 +393,11 @@ let _isImportingConfig = false;
 let _lastPersistedConfigJson: string | null = null;
 /** 防抖保存定时器句柄（仅在有待触发定时器时非空） */
 let saveTimeout: ReturnType<typeof setTimeout> | null = null;
+/** 单队列写盘串行状态，避免并发 saveConfig 互相覆盖或提前结束 flush */
+let activeConfigSavePromise: Promise<void> | null = null;
+let isDrainingConfigSaves = false;
+let configSaveQueued = false;
+let _configSaveEpoch = 0;
 
 export const useAppStore = create<AppState>()(
   subscribeWithSelector((set, get) => ({
@@ -1685,6 +1690,7 @@ export const useAppStore = create<AppState>()(
       _isImportingConfig = true;
       try {
         set(nextStoreState);
+        _configSaveEpoch += 1;
         _lastPersistedConfigJson = get().projectInterface?.name
           ? JSON.stringify(generateConfig())
           : null;
@@ -2777,28 +2783,42 @@ function generateConfig(): MxuConfig {
   };
 }
 
-async function persistConfigIfDirty(
-  state: AppState & { projectInterface: ProjectInterface },
-): Promise<boolean> {
-  const config = generateConfig();
-  const serialized = JSON.stringify(config);
-  if (serialized === _lastPersistedConfigJson) {
-    return false;
-  }
-  const previousSnapshot = _lastPersistedConfigJson;
-  _lastPersistedConfigJson = serialized;
+async function drainConfigSaves(): Promise<void> {
+  isDrainingConfigSaves = true;
   try {
-    const ok = await saveConfig(state.dataPath, config, state.projectInterface.name);
-    if (ok === false && _lastPersistedConfigJson === serialized) {
-      _lastPersistedConfigJson = previousSnapshot;
+    while (configSaveQueued) {
+      configSaveQueued = false;
+      const state = useAppStore.getState();
+      if (!canPersistConfig(state)) return;
+
+      const epoch = _configSaveEpoch;
+      const config = generateConfig();
+      const serialized = JSON.stringify(config);
+      if (serialized === _lastPersistedConfigJson) {
+        continue;
+      }
+
+      const ok = await saveConfig(state.dataPath, config, state.projectInterface.name);
+      if (ok !== false && epoch === _configSaveEpoch) {
+        _lastPersistedConfigJson = serialized;
+      }
     }
-    return ok !== false;
-  } catch (err) {
-    if (_lastPersistedConfigJson === serialized) {
-      _lastPersistedConfigJson = previousSnapshot;
-    }
-    throw err;
+  } finally {
+    isDrainingConfigSaves = false;
+    activeConfigSavePromise = null;
   }
+}
+
+function enqueueConfigSave(): Promise<void> {
+  configSaveQueued = true;
+  if (!activeConfigSavePromise) {
+    const run = drainConfigSaves();
+    if (isDrainingConfigSaves) {
+      activeConfigSavePromise = run;
+    }
+    return run;
+  }
+  return activeConfigSavePromise;
 }
 
 // 防抖保存配置
@@ -2812,7 +2832,9 @@ function debouncedSaveConfig() {
     // 仅在初始化完成后持久化，避免启动早期误覆盖用户配置
     if (!canPersistConfig(state)) return;
 
-    void persistConfigIfDirty(state);
+    void enqueueConfigSave().catch((err) => {
+      loggers.app.error('自动保存配置失败:', err);
+    });
   }, 500);
 }
 
@@ -2824,6 +2846,8 @@ useAppStore.subscribe(
         clearTimeout(saveTimeout);
         saveTimeout = null;
       }
+      configSaveQueued = false;
+      _configSaveEpoch += 1;
       _lastPersistedConfigJson = null;
     }
   },
@@ -2900,10 +2924,10 @@ useAppStore.subscribe(
 );
 
 /**
- * 当前是否存在防抖窗口内尚未落盘的有效配置改动（排除仅 isRunning 等非持久化变动）。
+ * 当前是否存在防抖窗口内或写盘进行中尚未落盘的有效配置改动（排除仅 isRunning 等非持久化变动）。
  */
 export function hasPendingConfigSave(): boolean {
-  if (!saveTimeout) return false;
+  if (!saveTimeout && !activeConfigSavePromise) return false;
   const state = useAppStore.getState();
   if (!canPersistConfig(state)) return false;
   return JSON.stringify(generateConfig()) !== _lastPersistedConfigJson;
@@ -2939,16 +2963,22 @@ export function flushConfig(): MxuConfig | null {
 }
 
 /**
- * 在写入/删除系统凭据前把尚未落盘的防抖配置同步到后端，
+ * 在写入/删除系统凭据前把尚未落盘的防抖配置与进行中的写盘同步到后端，
  * 避免 Rust 侧基于旧内存快照写回配置时覆盖刚刚修改的其他设置。
  */
 async function flushPendingConfigBeforeCredentialChange(): Promise<void> {
-  if (!saveTimeout) return;
-  clearTimeout(saveTimeout);
-  saveTimeout = null;
-  const state = useAppStore.getState();
-  if (!canPersistConfig(state)) return;
-  await persistConfigIfDirty(state);
+  if (saveTimeout) {
+    clearTimeout(saveTimeout);
+    saveTimeout = null;
+    const state = useAppStore.getState();
+    if (canPersistConfig(state)) {
+      await enqueueConfigSave();
+      return;
+    }
+  }
+  if (activeConfigSavePromise) {
+    await activeConfigSavePromise;
+  }
 }
 
 /**
@@ -2962,12 +2992,14 @@ export function flushSaveConfig(): void {
   }
   const state = useAppStore.getState();
   if (!canPersistConfig(state)) return;
-  void persistConfigIfDirty(state);
+  void enqueueConfigSave().catch((err) => {
+    loggers.app.error('立即保存配置失败:', err);
+  });
 }
 
 /**
- * 取消待执行的防抖保存并等待本次配置落盘完成。
- * 供重启前使用，避免刚修改的端口等设置在 500ms 防抖窗口内被进程退出打断。
+ * 取消待执行的防抖保存并等待当前与排队中的配置落盘全部完成。
+ * 供重启前使用，避免刚修改的端口等设置在防抖窗口或写盘中途被进程退出打断。
  */
 export async function flushSaveConfigAsync(): Promise<void> {
   if (saveTimeout) {
@@ -2975,6 +3007,11 @@ export async function flushSaveConfigAsync(): Promise<void> {
     saveTimeout = null;
   }
   const state = useAppStore.getState();
-  if (!canPersistConfig(state)) return;
-  await persistConfigIfDirty(state);
+  if (!canPersistConfig(state)) {
+    if (activeConfigSavePromise) {
+      await activeConfigSavePromise;
+    }
+    return;
+  }
+  await enqueueConfigSave();
 }

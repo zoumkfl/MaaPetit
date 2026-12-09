@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => ({
   saved: [] as Array<{ dataPath: string; config: Record<string, unknown>; projectName: string }>,
+  saveImpl: null as null | ((dataPath: string, config: Record<string, unknown>, projectName: string) => Promise<boolean>),
+  credentialEvents: [] as string[],
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -14,13 +16,27 @@ vi.mock('@/services/appearanceStorage', async () => {
 
 vi.mock('@/services/configService', () => ({
   saveConfig: async (dataPath: string, config: Record<string, unknown>, projectName: string) => {
+    if (h.saveImpl) {
+      return await h.saveImpl(dataPath, config, projectName);
+    }
     h.saved.push({ dataPath, config, projectName });
     return true;
   },
 }));
 
 vi.mock('@/services/credentialService', () => ({
-  setCredential: vi.fn(),
+  setCredential: vi.fn(async () => {
+    h.credentialEvents.push('setCredential');
+    return {
+      storage: 'os',
+      available: true,
+      cdkConfigured: true,
+      cdkLast4: '1234',
+      githubPatConfigured: false,
+      credentialVersion: 3,
+      legacyPending: false,
+    };
+  }),
   deleteCredential: vi.fn(),
   getCredentialStatus: vi.fn(),
 }));
@@ -28,6 +44,7 @@ vi.mock('@/services/credentialService', () => ({
 import { loadWebUILayout } from '../src/services/appearanceStorage';
 import {
   flushPendingConfig,
+  flushSaveConfigAsync,
   hasPendingConfigSave,
   useAppStore,
 } from '@/stores/appStore';
@@ -142,6 +159,8 @@ describe('multi-client config sync stability (WebUI + Desktop)', () => {
 
     useAppStore.setState(initialState, true);
     h.saved.length = 0;
+    h.saveImpl = null;
+    h.credentialEvents.length = 0;
 
     useAppStore.setState({
       projectInterface: TEST_INTERFACE,
@@ -316,5 +335,88 @@ describe('multi-client config sync stability (WebUI + Desktop)', () => {
 
     await vi.advanceTimersByTimeAsync(1000);
     expect(h.saved).toHaveLength(0);
+  });
+
+  it('waits for an in-flight debounced save inside flushSaveConfigAsync and serializes concurrent edits', async () => {
+    setTauriEnv(true);
+    useAppStore.getState().importConfig(makeConfig({ lastActiveInstanceId: 'tab-1' }));
+    useAppStore.getState().setConfigPersistenceReady(true);
+
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const resolvers: Array<() => void> = [];
+    h.saveImpl = async (dataPath, config, projectName) => {
+      inFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve);
+      });
+      h.saved.push({ dataPath, config, projectName });
+      inFlight -= 1;
+      return true;
+    };
+
+    // Mutation A triggers debounced save; advance 500ms so save A is now in-flight.
+    useAppStore.getState().setWebServerPort(12705);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(resolvers).toHaveLength(1);
+    expect(hasPendingConfigSave()).toBe(true);
+
+    // While save A is still in-flight, mutate to B and call flushSaveConfigAsync (e.g. before restart).
+    useAppStore.getState().setWebServerPort(12709);
+    let flushDone = false;
+    const flushPromise = flushSaveConfigAsync().then(() => {
+      flushDone = true;
+    });
+
+    await Promise.resolve();
+    expect(flushDone).toBe(false);
+    // Must not start save B until save A finishes.
+    expect(resolvers).toHaveLength(1);
+
+    // Complete save A -> save B should now start automatically.
+    resolvers.shift()!();
+    await vi.waitFor(() => {
+      expect(resolvers).toHaveLength(1);
+    });
+    expect(flushDone).toBe(false);
+
+    // Complete save B -> flushSaveConfigAsync now resolves with both writes serialized in order.
+    resolvers.shift()!();
+    await flushPromise;
+    expect(flushDone).toBe(true);
+    expect(maxConcurrent).toBe(1);
+    expect(h.saved.map((item) => (item.config.settings as { webServerPort?: number }).webServerPort)).toEqual([
+      12705,
+      12709,
+    ]);
+  });
+
+  it('waits for an in-flight debounced save before persisting a credential update', async () => {
+    setTauriEnv(true);
+    useAppStore.getState().importConfig(makeConfig({ lastActiveInstanceId: 'tab-1' }));
+    useAppStore.getState().setConfigPersistenceReady(true);
+
+    let releaseSave: (() => void) | null = null;
+    h.saveImpl = async (dataPath, config, projectName) => {
+      await new Promise<void>((resolve) => {
+        releaseSave = resolve;
+      });
+      h.credentialEvents.push('saveConfigDone');
+      h.saved.push({ dataPath, config, projectName });
+      return true;
+    };
+
+    useAppStore.getState().setWebServerPort(12711);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(releaseSave).not.toBeNull();
+
+    const credPromise = useAppStore.getState().saveMirrorChyanCdk('TEST_CDK_1234');
+    await Promise.resolve();
+    expect(h.credentialEvents).toEqual([]);
+
+    releaseSave!();
+    await credPromise;
+    expect(h.credentialEvents).toEqual(['saveConfigDone', 'setCredential']);
   });
 });
