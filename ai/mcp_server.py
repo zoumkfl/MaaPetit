@@ -86,8 +86,15 @@ def load_interface():
     }
 
 
+ROUTE_TEST_ENTRY = "MaaPetit_RouteTest"
+
+
 def visible(task):
-    return not HIDDEN_GROUPS.intersection(task.get("group", []))
+    return (
+        task.get("developer_only") is not True
+        and task.get("entry") != ROUTE_TEST_ENTRY
+        and not HIDDEN_GROUPS.intersection(task.get("group", []))
+    )
 
 
 def task_definitions(interface):
@@ -480,6 +487,10 @@ def writable_config():
 def set_task_enabled(args):
     config = writable_config()
     page = page_of(config, args["page"])
+    interface = load_interface()
+    definition = task_definitions(interface).get(args["task"])
+    if not definition or not visible(definition):
+        raise ToolError(f"没有任务 {args['task']}，可以先调用 list_tasks。")
     task = task_of(page, args["task"])
     if not isinstance(args["enabled"], bool):
         raise ToolError("enabled 需要 true 或 false。")
@@ -506,8 +517,8 @@ def set_task_option(args):
     page = page_of(config, args["page"])
     interface = load_interface()
     definition = task_definitions(interface).get(args["task"])
-    if not definition:
-        raise ToolError(f"没有任务 {args['task']}。")
+    if not definition or not visible(definition):
+        raise ToolError(f"没有任务 {args['task']}，可以先调用 list_tasks。")
     allowed = []
     for key in definition.get("option", []):
         option_keys(key, interface["options"], allowed)

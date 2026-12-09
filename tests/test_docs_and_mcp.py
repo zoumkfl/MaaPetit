@@ -447,5 +447,69 @@ class McpReadManualTests(unittest.TestCase):
                     mcp_server.read_manual({"section": "re"})
 
 
+class McpVisibilityGuardTests(unittest.TestCase):
+    def test_developer_only_and_hidden_tasks_are_excluded_from_list_and_mutations(self):
+        listed_names = {item["name"] for item in mcp_server.list_tasks({})}
+        self.assertIn("claim_mail", listed_names)
+        self.assertIn("fishing_coastal", listed_names)
+
+        interface = mcp_server.load_interface()
+        hidden_or_dev = {
+            task["name"]
+            for task in interface["tasks"]
+            if task.get("developer_only") is True
+            or task.get("entry") == mcp_server.ROUTE_TEST_ENTRY
+            or mcp_server.HIDDEN_GROUPS.intersection(task.get("group", []))
+        }
+        self.assertIn("daily_routine", hidden_or_dev)
+        self.assertIn("crop_market_check", hidden_or_dev)
+        self.assertIn("galactic_bazaar_daily", hidden_or_dev)
+        self.assertEqual(listed_names & hidden_or_dev, set())
+
+        sample_blocked = ["daily_routine"]
+        hidden_group_task = next(
+            (t["name"] for t in interface["tasks"] if mcp_server.HIDDEN_GROUPS.intersection(t.get("group", []))),
+            None,
+        )
+        if hidden_group_task:
+            sample_blocked.append(hidden_group_task)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "mxu-MaaPetit.json"
+            cfg_data = {
+                "instances": [
+                    {
+                        "id": "p1",
+                        "name": "默认配置",
+                        "tasks": [
+                            {"id": f"t-{i}", "taskName": name, "enabled": False, "optionValues": {}}
+                            for i, name in enumerate(sample_blocked)
+                        ],
+                    }
+                ]
+            }
+            cfg_path.write_text(json.dumps(cfg_data, ensure_ascii=False), encoding="utf-8")
+
+            with (
+                mock.patch.object(mcp_server, "CONFIG", cfg_path),
+                mock.patch.object(mcp_server, "ALLOW_WRITE", True),
+                mock.patch.object(mcp_server, "running", return_value=False),
+            ):
+                for blocked_name in sample_blocked:
+                    with self.subTest(task=blocked_name):
+                        with self.assertRaises(mcp_server.ToolError):
+                            mcp_server.get_task_options({"task": blocked_name})
+                        with self.assertRaises(mcp_server.ToolError):
+                            mcp_server.add_task({"page": "默认配置", "task": blocked_name})
+                        with self.assertRaises(mcp_server.ToolError):
+                            mcp_server.set_task_enabled(
+                                {"page": "默认配置", "task": blocked_name, "enabled": True}
+                            )
+                        with self.assertRaises(mcp_server.ToolError):
+                            mcp_server.set_task_option(
+                                {"page": "默认配置", "task": blocked_name, "option": "any", "value": True}
+                            )
+
+
 if __name__ == "__main__":
     unittest.main()
