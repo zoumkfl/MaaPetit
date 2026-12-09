@@ -89,12 +89,20 @@ export function setServerPort(port: number): void {
   log.info('WebSocket 目标端口已设置:', port);
 }
 
+function formatWsHostname(hostname: string): string {
+  const host = hostname || '127.0.0.1';
+  if (host.includes(':') && !host.startsWith('[')) {
+    return `[${host}]`;
+  }
+  return host;
+}
+
 function getWsUrl(): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 
   // 已探测到后端端口：直连（tauri 生产模式下 tauri://localhost 相对路径不可用）
   if (serverPort && serverPort > 0) {
-    const hostname = window.location.hostname || '127.0.0.1';
+    const hostname = formatWsHostname(window.location.hostname);
     return `${protocol}//${hostname}:${serverPort}/api/ws`;
   }
 
@@ -104,7 +112,7 @@ function getWsUrl(): string {
   }
 
   // Fallback：直连后端
-  const hostname = window.location.hostname || '127.0.0.1';
+  const hostname = formatWsHostname(window.location.hostname);
   const port = serverPort || 12701;
   return `${protocol}//${hostname}:${port}/api/ws`;
 }
@@ -112,6 +120,13 @@ function getWsUrl(): string {
 // ============================================================================
 // 连接管理
 // ============================================================================
+
+function detachSocketListeners(socket: WebSocket): void {
+  socket.removeEventListener('open', onOpen);
+  socket.removeEventListener('close', onClose);
+  socket.removeEventListener('error', onError);
+  socket.removeEventListener('message', onMessage);
+}
 
 function scheduleReconnect() {
   if (stopped) return;
@@ -127,7 +142,8 @@ function scheduleReconnect() {
   reconnectDelay = Math.min(reconnectDelay * 2, 30000);
 }
 
-function onOpen() {
+function onOpen(event: Event) {
+  if (event.target !== ws) return;
   log.info('WebSocket 已连接');
   reconnectDelay = 1000;
 
@@ -141,7 +157,12 @@ function onOpen() {
 }
 
 function onClose(event: CloseEvent) {
+  if (event.target !== ws) return;
+  const closedSocket = ws;
   ws = null;
+  if (closedSocket) {
+    detachSocketListeners(closedSocket);
+  }
   currentlyConnected = false;
   if (!stopped) {
     log.warn(`WebSocket 断开 (code=${event.code})，准备重连`);
@@ -152,12 +173,14 @@ function onClose(event: CloseEvent) {
   }
 }
 
-function onError() {
+function onError(event: Event) {
+  if (event.target !== ws) return;
   // 错误通常紧接着 onClose，不需要额外处理
   log.debug('WebSocket 发生错误');
 }
 
 function onMessage(event: MessageEvent) {
+  if (event.target !== ws) return;
   let msg: WsMessage;
   try {
     msg = JSON.parse(event.data as string) as WsMessage;
@@ -195,30 +218,38 @@ export function connect(): void {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
+  if (ws) {
+    detachSocketListeners(ws);
+    ws = null;
+  }
 
   stopped = false;
   const url = getWsUrl();
   log.info('连接 WebSocket:', url);
 
-  ws = new WebSocket(url);
-  ws.addEventListener('open', onOpen);
-  ws.addEventListener('close', onClose);
-  ws.addEventListener('error', onError);
-  ws.addEventListener('message', onMessage);
+  const socket = new WebSocket(url);
+  ws = socket;
+  socket.addEventListener('open', onOpen);
+  socket.addEventListener('close', onClose);
+  socket.addEventListener('error', onError);
+  socket.addEventListener('message', onMessage);
 }
 
 /** 主动断开并停止自动重连 */
 export function disconnect(): void {
   stopped = true;
   currentlyConnected = false;
+  hasEverConnected = false;
   hasUnexpectedDisconnect = false;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
   if (ws) {
-    ws.close();
+    const closing = ws;
     ws = null;
+    detachSocketListeners(closing);
+    closing.close();
   }
 }
 
