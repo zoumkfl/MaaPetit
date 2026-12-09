@@ -128,8 +128,13 @@ def add_incremental_packages(version: str, packages: dict[str, str]):
     sums = ROOT / "artifacts" / f"MaaPetit-v{version}-SHA256SUMS.txt"
     for path in extra:
         packages[path.name] = digest(path)
-    sums.write_text("".join(f"{checksum}  {name}\n" for name, checksum in sorted(packages.items())
-                            if name != sums.name), encoding="utf-8")
+    # Keep runtime/patch archives ahead of -setup.exe (ASCII '-' < '.') so older
+    # clients falling back to SHA256SUMS.txt select the in-app ZIP archive first.
+    ordered = sorted(
+        ((name, checksum) for name, checksum in packages.items() if name != sums.name),
+        key=lambda item: (item[0].endswith("-setup.exe"), item[0]),
+    )
+    sums.write_text("".join(f"{checksum}  {name}\n" for name, checksum in ordered), encoding="utf-8")
     packages[sums.name] = digest(sums)
 
 
