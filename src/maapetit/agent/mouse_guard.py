@@ -724,6 +724,11 @@ def _apply_clip_fallback(u32, clip_rect: tuple[int, int, int, int] | None):
     return True, (prev if has_prev else None)
 
 
+def _restore_clip_fallback(u32, prev_clip, dpi_ctx) -> None:
+    with dpi_ctx():
+        u32.ClipCursor(ctypes.byref(prev_clip) if prev_clip is not None else None)
+
+
 @contextmanager
 def guarded_borrowed_cursor(
     screen_x: int,
@@ -785,35 +790,42 @@ def guarded_borrowed_cursor(
     elif status == "deferred_button_down":
         clip_rect = None
 
-    clipped = False
-    prev_clip = None
-    if not armed and clip_rect is not None:
-        clipped, prev_clip = _apply_clip_fallback(u32, clip_rect)
-
     saved = wintypes.POINT()
     restore_cursor = False
+    clipped = False
+    prev_clip = None
     try:
         with dpi_ctx():
+            # Capture the user's real cursor position BEFORE ClipCursor, because Win32
+            # ClipCursor immediately warps an external cursor inside clip_rect.
             restore_cursor = bool(u32.GetCursorPos(ctypes.byref(saved)))
+            if not armed and clip_rect is not None:
+                clipped, prev_clip = _apply_clip_fallback(u32, clip_rect)
             u32.SetCursorPos(int(screen_x), int(screen_y))
-    except Exception:
-        if clipped:
-            u32.ClipCursor(ctypes.byref(prev_clip) if prev_clip is not None else None)
-        if armed:
-            guard.disarm()
+    except BaseException:
+        try:
+            if clipped:
+                _restore_clip_fallback(u32, prev_clip, dpi_ctx)
+        finally:
+            if armed:
+                guard.disarm()
         raise
 
     try:
         yield BorrowLease(True, guard=guard, armed=armed)
     finally:
+        # Release ClipCursor BEFORE restoring SetCursorPos, otherwise Windows silently
+        # clamps the restored position back inside clip_rect.
         try:
-            if restore_cursor:
-                dx, dy = guard.read_accum_delta() if armed else (0, 0)
-                with dpi_ctx():
-                    rx, ry = _clamp_virtual_screen(u32, int(saved.x) + dx, int(saved.y) + dy)
-                    u32.SetCursorPos(rx, ry)
-        finally:
             if clipped:
-                u32.ClipCursor(ctypes.byref(prev_clip) if prev_clip is not None else None)
-            if armed:
-                guard.disarm()
+                _restore_clip_fallback(u32, prev_clip, dpi_ctx)
+        finally:
+            try:
+                if restore_cursor:
+                    dx, dy = guard.read_accum_delta() if armed else (0, 0)
+                    with dpi_ctx():
+                        rx, ry = _clamp_virtual_screen(u32, int(saved.x) + dx, int(saved.y) + dy)
+                        u32.SetCursorPos(rx, ry)
+            finally:
+                if armed:
+                    guard.disarm()
