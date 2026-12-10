@@ -511,6 +511,38 @@ class InstallerPackagingTests(unittest.TestCase):
         self.assertIn('static file whitelist', english_build.lower())
         self.assertIn('uninstall', english_build.lower())
 
+    def test_add_incremental_packages_lists_zip_archives_before_setup_exe_in_sha256sums(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / 'artifacts'
+            out.mkdir()
+            zip_name = 'MaaPetit-v0.2.5-win-x86_64.zip'
+            setup_name = 'MaaPetit-v0.2.5-win-x86_64-setup.exe'
+            patch_name = 'MaaPetit-v0.2.5-from-v0.2.4.patch.zip'
+            source_name = 'MaaPetit-v0.2.5-source.zip'
+            for name in (zip_name, setup_name, patch_name, source_name):
+                (out / name).write_bytes(name.encode())
+
+            packages = {
+                setup_name: hashlib.sha256((out / setup_name).read_bytes()).hexdigest(),
+                zip_name: hashlib.sha256((out / zip_name).read_bytes()).hexdigest(),
+                source_name: hashlib.sha256((out / source_name).read_bytes()).hexdigest(),
+            }
+            with (
+                mock.patch.object(publish_release, 'ROOT', root),
+                mock.patch.object(publish_release, 'previous_baselines', return_value=[]),
+                mock.patch.object(publish_release, 'build_updates', return_value=[out / patch_name]),
+            ):
+                publish_release.add_incremental_packages('0.2.5', packages)
+
+            lines = (out / 'MaaPetit-v0.2.5-SHA256SUMS.txt').read_text(encoding='utf-8').splitlines()
+            names = [line.split('  ', 1)[1] for line in lines]
+            self.assertIn(zip_name, names)
+            self.assertIn(setup_name, names)
+            self.assertLess(names.index(zip_name), names.index(setup_name))
+            self.assertLess(names.index(patch_name), names.index(setup_name))
+            self.assertEqual(names[-1], setup_name)
+
 
 if __name__ == '__main__':
     unittest.main()
