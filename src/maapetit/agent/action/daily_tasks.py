@@ -18,7 +18,9 @@ from maapetit.agent.daily.modules import DEFAULT_MODULE_ORDER, MODULE_REGISTRY
 from maapetit.agent.daily.runtime import Executors
 from maapetit.agent.diagnostics import save_image
 from maapetit.agent.file_io import write_json
+from maapetit.agent.navigation.models import GameWindowClosed
 from maapetit.agent.registration import agent_action
+from maapetit.agent.task_control import TaskStopped
 from maapetit.agent.telemetry import emit_event, record_task_metrics
 from maapetit.paths import app_root
 
@@ -78,6 +80,8 @@ class DailyRoutineAction(CustomAction):
                     continue
                 try:
                     result = runner(runtime, params)
+                except (TaskStopped, GameWindowClosed):
+                    raise
                 except Exception as error:
                     runtime.diagnostic(f"daily_{module_id}", str(error))
                     runtime.log(f"【{label}】执行异常：{error}，将继续下一项。")

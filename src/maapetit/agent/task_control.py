@@ -144,6 +144,13 @@ class ForegroundSession:
     def register(self, inputs):
         self.inputs.add(inputs)
 
+    def _release_all_inputs(self):
+        for inputs in list(self.inputs):
+            try:
+                inputs.release()
+            except Exception:
+                traceback.print_exc()
+
     @property
     def controller(self):
         # Repeated Tasker.controller queries replace the Agent's native proxy,
@@ -273,11 +280,7 @@ class ForegroundSession:
             message = f"任务已停止：{error}"
             self._frame_failure = message
             write_message(message, message)
-            for inputs in list(self.inputs):
-                try:
-                    inputs.release()
-                except Exception:
-                    traceback.print_exc()
+            self._release_all_inputs()
             try:
                 self.notify(message)
             except Exception:
@@ -310,8 +313,7 @@ class ForegroundSession:
 
         The resident helper handles this itself and waits for the game to return.
         """
-        for inputs in list(self.inputs):
-            inputs.release()
+        self._release_all_inputs()
         if not self._background_observation:
             try:
                 self.notify("游戏窗口已关闭，后续任务已停止。重新打开游戏后再运行。")
@@ -424,8 +426,7 @@ class ForegroundSession:
                 raise TaskStopped("任务已停止。")
             foreground = adapter.foreground()
             if self._observed_foreground is not None and foreground != self._observed_foreground:
-                for inputs in list(self.inputs):
-                    inputs.release()
+                self._release_all_inputs()
                 self.generation += 1
             self._observed_foreground = foreground
             return
@@ -460,8 +461,7 @@ class ForegroundSession:
                 elapsed_s=elapsed_s,
                 samples=samples,
             )
-            for inputs in list(self.inputs):
-                inputs.release()
+            self._release_all_inputs()
             bring_back = not self._background_observation and self._returns_to_game()
             self.notify("游戏已离开前台，正在切回游戏继续运行。" if bring_back
                         else "游戏已离开前台，任务暂停；切回星布谷地后自动继续。")
@@ -529,8 +529,7 @@ def task_session(context, task_id):
         yield session
     finally:
         try:
-            for inputs in list(session.inputs):
-                inputs.release()
+            session._release_all_inputs()
             if session._frame_failure or context.tasker.stopping:
                 _SESSIONS.pop(key, None)
         finally:
