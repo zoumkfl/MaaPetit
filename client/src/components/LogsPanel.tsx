@@ -152,6 +152,7 @@ export function LogsPanel({ instanceId }: { instanceId?: string } = {}) {
 
   // 获取当前实例的日志
   const visibleLogs = useMemo(() => logs.slice(-visibleLogLimit), [logs, visibleLogLimit]);
+  const latestLogId = visibleLogs.length > 0 ? visibleLogs[visibleLogs.length - 1].id : null;
   const canShowMoreLogs =
     visibleLogLimit === DEFAULT_VISIBLE_LOG_LIMIT &&
     visibleLogs.length === DEFAULT_VISIBLE_LOG_LIMIT;
@@ -168,7 +169,7 @@ export function LogsPanel({ instanceId }: { instanceId?: string } = {}) {
     // scrollIntoView would also scroll the page holding this panel.
     const el = logsContainerRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [logs.length, visibleLogLimit]);
+  }, [latestLogId, visibleLogs.length, visibleLogLimit]);
 
   const handleLogsScroll = useCallback(() => {
     const el = logsContainerRef.current;
@@ -198,15 +199,14 @@ export function LogsPanel({ instanceId }: { instanceId?: string } = {}) {
   const handleShowMoreLogs = useCallback(() => {
     if (isExpandingLogs) return;
 
-    const targetLimit = EXPANDED_LOG_LIMIT;
     setIsExpandingLogs(true);
 
     void (async () => {
       try {
         const backendLogs = await getAllLogsFromBackend();
         const restoredBackendLogs: Record<string, LogEntry[]> = {};
-        for (const [instanceId, entries] of Object.entries(backendLogs || {})) {
-          restoredBackendLogs[instanceId] = entries.map((entry) => ({
+        for (const [entryInstanceId, entries] of Object.entries(backendLogs || {})) {
+          restoredBackendLogs[entryInstanceId] = entries.map((entry) => ({
             id: entry.id,
             timestamp: new Date(entry.timestamp),
             type: entry.type as LogType,
@@ -216,6 +216,7 @@ export function LogsPanel({ instanceId }: { instanceId?: string } = {}) {
         }
 
         const store = useAppStore.getState();
+        const targetLimit = Math.max(EXPANDED_LOG_LIMIT, store.maxLogsPerInstance);
         const restoredPersistentLogs = loadPersistedRuntimeLogs(targetLimit);
         const mergedLogs = mergeRuntimeLogs(
           targetLimit,
@@ -225,7 +226,9 @@ export function LogsPanel({ instanceId }: { instanceId?: string } = {}) {
         );
 
         useAppStore.setState({ instanceLogs: mergedLogs });
-        setMaxLogsPerInstance(targetLimit);
+        if (store.maxLogsPerInstance < targetLimit) {
+          setMaxLogsPerInstance(targetLimit);
+        }
         setVisibleLogLimit(targetLimit);
       } catch {
         // Rehydration failed; keep the 500-line window and allow retry.
