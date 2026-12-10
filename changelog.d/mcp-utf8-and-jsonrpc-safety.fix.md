@@ -1,0 +1,1 @@
+- (AI 助手 / MCP) 修复中文 Windows 在 `PYTHONUTF8=1` 环境下调用 `tasklist` 触发 GBK 解码异常的问题，并拦截畸形 JSON-RPC 请求与不可哈希工具参数，避免 MCP stdio 服务异常退出。 @zoumkfl

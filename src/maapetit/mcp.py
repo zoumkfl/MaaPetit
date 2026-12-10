@@ -181,14 +181,14 @@ def running():
         try:
             res = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq MaaPetit.exe", "/NH"],
-                capture_output=True, text=True, timeout=10,
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                capture_output=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (OSError, subprocess.SubprocessError):
             return True
         if res.returncode != 0:
             return True
-        return "maapetit.exe" in res.stdout.lower()
+        return b"maapetit.exe" in (res.stdout or b"").lower()
     if sys.platform.startswith("linux"):
         return _linux_running()
     return True
@@ -626,8 +626,19 @@ def schema(name, entry):
         "type": "object", "properties": properties, "required": required, "additionalProperties": False}}
 
 
+class InvalidParamsError(Exception):
+    """JSON-RPC -32602 invalid params error."""
+
+
 def handle(message):
-    method, params = message.get("method"), message.get("params") or {}
+    method = message.get("method")
+    raw_params = message.get("params")
+    if raw_params is None:
+        params = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        raise InvalidParamsError("params must be a JSON object")
     if method == "initialize":
         return {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}},
                 "serverInfo": {"name": "maapetit", "version": load_interface()["version"]},
@@ -637,17 +648,25 @@ def handle(message):
     if method == "tools/list":
         return {"tools": [schema(name, entry) for name, entry in tools().items()]}
     if method == "tools/call":
-        entry = tools().get(params.get("name"))
+        name = params.get("name")
+        entry = tools().get(name) if isinstance(name, str) else None
         if not entry:
-            return text_result(f"没有工具 {params.get('name')}。", True)
+            return text_result(f"没有工具 {name}。", True)
+        raw_args = params.get("arguments")
+        if raw_args is None:
+            arguments = {}
+        elif isinstance(raw_args, dict):
+            arguments = raw_args
+        else:
+            return text_result("工具参数 arguments 必须是 JSON 对象。", True)
         try:
-            return text_result(json.dumps(entry[0](params.get("arguments") or {}), ensure_ascii=False, indent=2))
+            return text_result(json.dumps(entry[0](arguments), ensure_ascii=False, indent=2))
         except ToolError as error:
             return text_result(str(error), True)
         except KeyError as error:
             return text_result(f"缺少参数 {error}。", True)
-        except (OSError, ValueError) as error:
-            return text_result(f"读取或写入失败：{error}", True)
+        except (OSError, ValueError, TypeError) as error:
+            return text_result(f"参数无效或读写失败：{error}", True)
     raise LookupError(method)
 
 
@@ -670,13 +689,17 @@ def main():
             message = json.loads(line)
         except ValueError:
             continue
-        if "id" not in message:
-            continue  # Notifications need no reply.
+        if not isinstance(message, dict) or "id" not in message:
+            continue  # Notifications and non-object frames need no reply.
         reply = {"jsonrpc": "2.0", "id": message["id"]}
         try:
             reply["result"] = handle(message)
+        except InvalidParamsError as error:
+            reply["error"] = {"code": -32602, "message": str(error)}
         except LookupError:
             reply["error"] = {"code": -32601, "message": f"Method not found: {message.get('method')}"}
+        except Exception as error:
+            reply["error"] = {"code": -32603, "message": f"Internal error: {error}"}
         print(json.dumps(reply, ensure_ascii=False), flush=True)
 
 

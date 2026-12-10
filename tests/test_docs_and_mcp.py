@@ -4,6 +4,7 @@ import html
 import json
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -589,6 +590,100 @@ class McpProcessAndDeveloperGuardTests(unittest.TestCase):
                         })
                     save_mock.assert_not_called()
                 self.assertEqual(cfg_path.read_bytes(), original_bytes)
+
+
+class _ReconfigurableStringIO:
+    def __init__(self, initial: str = ""):
+        import io
+        self._buf = io.StringIO(initial)
+
+    def reconfigure(self, **_kwargs):
+        return None
+
+    def __getattr__(self, name: str):
+        return getattr(self._buf, name)
+
+    def __iter__(self):
+        return iter(self._buf)
+
+
+class McpResilienceTests(unittest.TestCase):
+    def test_running_handles_gbk_tasklist_bytes_under_utf8_mode(self):
+        gbk_empty = "信息: 没有运行的任务匹配指定标准。\r\n".encode("gbk")
+        gbk_running = b"MaaPetit.exe                  1234 Console                    1     80,000 K\r\n"
+
+        with (
+            mock.patch.object(mcp_server.os, "name", "nt"),
+            mock.patch.object(
+                mcp_server.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout=gbk_empty),
+            ) as run_mock,
+        ):
+            self.assertFalse(mcp_server.running())
+            self.assertNotIn("text", run_mock.call_args.kwargs)
+
+        with (
+            mock.patch.object(mcp_server.os, "name", "nt"),
+            mock.patch.object(
+                mcp_server.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout=gbk_running),
+            ),
+        ):
+            self.assertTrue(mcp_server.running())
+
+    def test_main_survives_malformed_jsonrpc_and_unhashable_tool_arguments(self):
+        requests = "\n".join(
+            [
+                "null",
+                "123",
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": "bad"}),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "get_task_options", "arguments": "bad"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "get_task_options", "arguments": {"task": ["unhashable"]}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": ["not-a-string"], "arguments": {}},
+                    }
+                ),
+                json.dumps({"jsonrpc": "2.0", "id": 5, "method": "ping"}),
+            ]
+        ) + "\n"
+        fake_in = _ReconfigurableStringIO(requests)
+        fake_out = _ReconfigurableStringIO()
+
+        with (
+            mock.patch.object(sys, "argv", ["maapetit.mcp"]),
+            mock.patch.object(sys, "stdin", fake_in),
+            mock.patch.object(sys, "stdout", fake_out),
+        ):
+            mcp_server.main()
+
+        replies = [json.loads(line) for line in fake_out.getvalue().splitlines() if line.strip()]
+        by_id = {reply["id"]: reply for reply in replies}
+        self.assertEqual(set(by_id.keys()), {1, 2, 3, 4, 5})
+        self.assertEqual(by_id[1]["error"]["code"], -32602)
+        self.assertTrue(by_id[2]["result"]["isError"])
+        self.assertTrue(by_id[3]["result"]["isError"])
+        self.assertTrue(by_id[4]["result"]["isError"])
+        self.assertEqual(by_id[5]["result"], {})
 
 
 if __name__ == "__main__":
