@@ -82,11 +82,13 @@ jobs:
               r"^(src|tests|scripts|tasks|options|resource|ai|build|changelog\.d)/"
               r"|^(interface\.json|\.python-version|pyproject\.toml|uv\.lock|CHANGELOG\.md)$"
               r"|^client/src/utils/cuisineRecipes(En)?\.ts$"
+              r"|^client/src/i18n/locales/.*\.ts$"
               r"|^client/src-tauri/(Cargo\.toml|tauri\.conf\.json)$"
+              r"|^\.github/workflows/build-(?:windows|linux)\.yml$"
           )
           client_re = re.compile(
-              r"^client/(src|public)/"
-              r"|^client/(index\.html|package\.json|pnpm-lock\.yaml|tsconfig.*\.json|vite\.config\..*)$"
+              r"^client/(src|public|tests)/"
+              r"|^client/(index\.html|package\.json|pnpm-lock\.yaml|tsconfig.*\.json|(?:vite|vitest)\.config\..*)$"
               r"|^\.node-version$"
           )
           rust_re = re.compile(

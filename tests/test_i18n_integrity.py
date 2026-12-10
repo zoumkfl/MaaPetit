@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 TRANSLATABLE_FIELDS = {"welcome", "description", "contact", "label", "pattern_msg", "min_filled_msg"}
 LOCALE_ENTRY_RE = re.compile(
-    r"""^[ \t]*(?:(?P<key>[\w$]+|"[\w$]+"|'[\w$]+'):\s*"""
+    r"""^[ \t]*(?:(?P<key>[\w$]+|"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+'):\s*"""
     r"""(?:(?P<object>\{)|(?P<value>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"))"""
     r"""|(?P<end>\}),?[ \t]*$)""",
     re.MULTILINE,
@@ -17,22 +17,29 @@ LOCALE_ENTRY_RE = re.compile(
 INTERPOLATION_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 
 
-def _client_locale_placeholders(locale: str) -> dict[str, list[str]]:
-    source = (ROOT / f"client/src/i18n/locales/{locale}.ts").read_text(encoding="utf-8")
+def _parse_locale_placeholders(source: str) -> dict[str, list[str]]:
     path: list[str] = []
     translations: dict[str, list[str]] = {}
     # The locale modules contain nested objects with string leaves.
     for entry in LOCALE_ENTRY_RE.finditer(source):
         if entry["end"]:
-            if path:
-                path.pop()
+            if not path:
+                raise AssertionError("Unmatched closing brace while parsing locale file")
+            path.pop()
             continue
         key = entry["key"].strip("'\"")
         if entry["object"]:
             path.append(key)
         else:
             translations[".".join([*path, key])] = sorted(INTERPOLATION_RE.findall(entry["value"]))
+    if path:
+        raise AssertionError(f"Unclosed locale object path(s): {path}")
     return translations
+
+
+def _client_locale_placeholders(locale: str) -> dict[str, list[str]]:
+    source = (ROOT / f"client/src/i18n/locales/{locale}.ts").read_text(encoding="utf-8")
+    return _parse_locale_placeholders(source)
 
 
 def _read_json(path: Path):
@@ -59,12 +66,46 @@ class I18nIntegrityTests(unittest.TestCase):
     def test_client_locales_match_keys_and_interpolations(self):
         reference = _client_locale_placeholders("zh-CN")
         self.assertIn("logs.messages.scheduleStarted", reference)
+        self.assertIn("handbook.labels.starsea-snow", reference)
+        self.assertIn("handbook.labels.starsea-hexia", reference)
+        self.assertIn("handbook.labels.starsea-tafa", reference)
         for locale in ("en-US", "zh-TW", "ja-JP", "ko-KR"):
             with self.subTest(locale=locale):
                 actual = _client_locale_placeholders(locale)
                 self.assertSetEqual(set(actual), set(reference))
                 differences = {key: actual[key] for key in reference if actual[key] != reference[key]}
                 self.assertEqual(differences, {}, "Interpolation placeholders differ from zh-CN")
+
+    def test_locale_parser_supports_quoted_hyphenated_objects_and_detects_imbalance(self):
+        sample = (
+            "export default {\n"
+            "  outer: {\n"
+            '    "hyphen-group": {\n'
+            '      "leaf-a": "Hello {{user}}",\n'
+            "    },\n"
+            "    after: 'Done',\n"
+            "  },\n"
+            "};\n"
+        )
+        parsed = _parse_locale_placeholders(sample)
+        self.assertEqual(
+            parsed,
+            {
+                "outer.hyphen-group.leaf-a": ["user"],
+                "outer.after": [],
+            },
+        )
+        with self.assertRaises(AssertionError):
+            _parse_locale_placeholders("export default {\n  a: '1',\n  },\n};\n")
+        with self.assertRaises(AssertionError):
+            _parse_locale_placeholders("export default {\n  outer: {\n    a: '1',\n};\n")
+
+    def test_ci_change_filters_cover_client_tests_locales_and_build_workflow(self):
+        ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn(r"^client/(src|public|tests)/", ci_text)
+        self.assertIn(r"(?:vite|vitest)\.config\..*", ci_text)
+        self.assertIn(r"|^client/src/i18n/locales/.*\.ts$", ci_text)
+        self.assertIn(r"|^\.github/workflows/build-(?:windows|linux)\.yml$", ci_text)
 
     def test_interface_languages_complete_and_clean(self):
         interface = _read_json(ROOT / "interface.json")
